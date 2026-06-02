@@ -37,25 +37,6 @@ namespace websocket = beast::websocket; // from <boost/beast/websocket.hpp>
 namespace net = boost::asio;            // from <boost/asio.hpp>
 namespace ssl = boost::asio::ssl;       // from <boost/asio/ssl.hpp>
 using tcp = boost::asio::ip::tcp;       // from <boost/asio/ip/tcp.hpp>
-
-enum class ConnectionState {
-    DISCONNECTED,
-    CONNECTING,
-    CONNECTED,
-    RECONNECTING
-};
-
-struct AudioFrame {
-    std::vector<char> data;
-    bool is_binary;
-    
-    AudioFrame(const char* d, size_t len, bool binary = true) 
-        : data(d, d + len), is_binary(binary) {}
-    
-    AudioFrame(const std::string& str, bool binary = false)
-        : data(str.begin(), str.end()), is_binary(binary) {}
-};
-
 /**
  * 发送音频数据及收到识别结果
  * 1. 连接
@@ -97,18 +78,18 @@ private:
     beast::flat_buffer buffer_;
     std::unique_ptr<char> read_buffer_;
     std::istream &stream_;
-    
-    ConnectionState state_;
-    std::queue<AudioFrame> audio_queue_;
-    std::mutex queue_mutex_;
     net::steady_timer timer_;
-    int reconnect_attempts_;
-    static constexpr int MAX_RECONNECT_ATTEMPTS = 5;
-    static constexpr int INITIAL_RECONNECT_DELAY_MS = 1000;
-    static constexpr size_t MAX_QUEUE_SIZE = 100;
-    bool start_frame_sent_;
-    bool finish_frame_needed_;
-    std::string current_sn_;
+    std::queue<std::vector<char>> audio_queue_;
+    std::mutex queue_mutex_;
+    int reconnect_count_;
+    int max_reconnect_;
+    std::chrono::milliseconds reconnect_delay_;
+    bool stream_ended_;
+
+    void start_audio_reading();
+    void on_timer(beast::error_code ec);
+    void on_reconnect_timer(beast::error_code ec);
+    void try_reconnect();
 
     // 1.2 DNS解析成功回调， 并开始连接端口
     void on_resolve(beast::error_code ec, tcp::resolver::results_type results);
@@ -128,24 +109,6 @@ private:
     // 2.2 开始参数帧成功，发送音频数据，并回调这个方法
     // 2.4 音频数据发送完，发送结束帧
     void on_write(beast::error_code ec, std::size_t bytes_transferred);
-    
-    // 发送队列中的下一帧
-    void send_next_frame();
-    
-    // 启动音频采集定时器
-    void start_audio_timer();
-    
-    // 音频采集定时器回调
-    void on_audio_timer(beast::error_code ec);
-    
-    // 重连定时器回调
-    void on_reconnect_timer(beast::error_code ec);
-    
-    // 开始重连流程
-    void start_reconnect();
-    
-    // 重置连接状态
-    void reset_connection();
 
     // 结束帧发送成功
     void on_finish_write(beast::error_code ec, std::size_t bytes_transferred);

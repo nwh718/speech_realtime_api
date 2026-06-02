@@ -11,10 +11,9 @@
 namespace realtime_asr {
 
 // ec 不为0表示有错误发送
-#define CHECK_EC_RECONNECT(ec, what) do {\
+#define CHECK_EC_RETURN(ec, what) do {\
     if (ec){\
         LOG(ERROR) << what << ": " << ec.value() << ": " << ec.message();\
-        start_reconnect();\
         return;\
     }\
 }while(0);
@@ -37,11 +36,11 @@ Session::Session(net::io_context &ioc, std::istream &stream, ssl::context &ctx)
         : resolver_(net::make_strand(ioc)), stream_(stream),
           read_buffer_(new char[5120]),
           ws_(net::make_strand(ioc), ctx),
-          state_(ConnectionState::DISCONNECTED),
-          timer_(net::make_strand(ioc)),
-          reconnect_attempts_(0),
-          start_frame_sent_(false),
-          finish_frame_needed_(false) {
+          timer_(ioc),
+          reconnect_count_(0),
+          max_reconnect_(3),
+          reconnect_delay_(1000),
+          stream_ended_(false) {
 
 }
 #else
@@ -50,57 +49,20 @@ Session::Session(net::io_context &ioc, std::istream &stream)
         : resolver_{net::make_strand(ioc)}, stream_{stream},
           read_buffer_{new char[5120]},
           ws_{net::make_strand(ioc)},
-          state_(ConnectionState::DISCONNECTED),
-          timer_(net::make_strand(ioc)),
-          reconnect_attempts_(0),
-          start_frame_sent_(false),
-          finish_frame_needed_(false) {
+          timer_(ioc),
+          reconnect_count_(0),
+          max_reconnect_(3),
+          reconnect_delay_(1000),
+          stream_ended_(false) {
 
 }
 
 #endif
 
-void Session::reset_connection() {
-    state_ = ConnectionState::DISCONNECTED;
-    start_frame_sent_ = false;
-}
-
-void Session::start_reconnect() {
-    if (reconnect_attempts_ >= MAX_RECONNECT_ATTEMPTS) {
-        LOG(ERROR) << "Max reconnect attempts reached, giving up";
-        return;
-    }
-    
-    state_ = ConnectionState::RECONNECTING;
-    reconnect_attempts_++;
-    
-    int delay = INITIAL_RECONNECT_DELAY_MS * (1 << (reconnect_attempts_ - 1));
-    LOG(INFO) << "Attempting to reconnect in " << delay << " ms (attempt " << reconnect_attempts_ << "/" << MAX_RECONNECT_ATTEMPTS << ")";
-    
-    timer_.expires_after(std::chrono::milliseconds(delay));
-    timer_.async_wait(beast::bind_front_handler(&Session::on_reconnect_timer, shared_from_this()));
-}
-
-void Session::on_reconnect_timer(beast::error_code ec) {
-    if (ec) {
-        LOG(ERROR) << "Reconnect timer error: " << ec.message();
-        return;
-    }
-    
-    if (state_ != ConnectionState::RECONNECTING) {
-        return;
-    }
-    
-    run();
-}
-
 /**
  * 开始运行
  */
 void Session::run() {
-    reset_connection();
-    state_ = ConnectionState::CONNECTING;
-    
     // 1.1 DNS解析，解析后调用on_resolve
     LOG(INFO) << "try to resolve: " << HOST << ":" << PORT;
     resolver_.async_resolve(HOST, std::to_string(PORT),
@@ -114,7 +76,7 @@ void Session::run() {
  * @param results
  */
 void Session::on_resolve(beast::error_code ec, tcp::resolver::results_type results) {
-    CHECK_EC_RECONNECT(ec, "resolve");
+    CHECK_EC_RETURN(ec, "resolve");
 
     // Set the timeout for the operation
     beast::get_lowest_layer(ws_).expires_after(std::chrono::milliseconds(2000));
@@ -130,7 +92,7 @@ void Session::on_resolve(beast::error_code ec, tcp::resolver::results_type resul
  * @param ec
  */
 void Session::on_connect(beast::error_code ec, tcp::resolver::results_type::endpoint_type) {
-    CHECK_EC_RECONNECT(ec, "connect");
+    CHECK_EC_RETURN(ec, "connect");
 #ifdef WITH_SSL
     ws_.next_layer().async_handshake(ssl::stream_base::client, beast::bind_front_handler(
             &Session::on_ssl_handshake, shared_from_this()));
@@ -154,15 +116,14 @@ void Session::handshake() {
     ws_.set_option(opt);
 
     // Perform the websocket handshake
-    current_sn_ = gene_uuid();
-    std::string path = PATH + "?sn=" + current_sn_;
+    std::string path = PATH + "?sn=" + gene_uuid();
     LOG(INFO) << "URI: " << HOST << path;
     ws_.async_handshake(HOST, path, beast::bind_front_handler(&Session::on_handshake, shared_from_this()));
 }
 
 #ifdef WITH_SSL
 void Session::on_ssl_handshake(beast::error_code ec) {
-    CHECK_EC_RECONNECT(ec, "on_ssl_handshake");
+    CHECK_EC_RETURN(ec, "on_ssl_handshake");
     handshake();
 }
 #endif
@@ -173,89 +134,19 @@ void Session::on_ssl_handshake(beast::error_code ec) {
  * @param ec
  */
 void Session::on_handshake(beast::error_code ec) {
-    CHECK_EC_RECONNECT(ec, "handshake");
-    
-    state_ = ConnectionState::CONNECTED;
-    reconnect_attempts_ = 0;
-    
-    LOG(INFO) << "Connected successfully";
+    CHECK_EC_RETURN(ec, "handshake");
+    reconnect_count_ = 0;
+    reconnect_delay_ = std::chrono::milliseconds(1000);
 
-    // 接收回调
     ws_.async_read(buffer_, beast::bind_front_handler(
             &Session::on_read,
             shared_from_this()));
-    
-    // 启动音频采集定时器
-    start_audio_timer();
-    
-    // 如果之前没有发送开始帧，现在发送
-    if (!start_frame_sent_) {
-        std::string start_json = gene_start_params();
-        LOG(INFO) << "try to send START Frame :" << start_json;
-        ws_.binary(false);
-        ws_.async_write(net::buffer(start_json), beast::bind_front_handler(
-                &Session::on_write, shared_from_this()));
-    } else {
-        // 开始帧已发送，直接发送队列中的数据
-        send_next_frame();
-    }
-}
-
-void Session::start_audio_timer() {
-    timer_.expires_after(std::chrono::milliseconds(160));
-    timer_.async_wait(beast::bind_front_handler(&Session::on_audio_timer, shared_from_this()));
-}
-
-void Session::on_audio_timer(beast::error_code ec) {
-    if (ec) {
-        LOG(ERROR) << "Audio timer error: " << ec.message();
-        return;
-    }
-    
-    if (stream_) {
-        stream_.read(read_buffer_.get(), 5120);
-        size_t bytes_read = stream_.gcount();
-        
-        if (bytes_read > 0) {
-            std::lock_guard<std::mutex> lock(queue_mutex_);
-            if (audio_queue_.size() < MAX_QUEUE_SIZE) {
-                audio_queue_.emplace(read_buffer_.get(), bytes_read, true);
-            } else {
-                LOG(WARNING) << "Audio queue full, dropping frame";
-            }
-        }
-    } else if (!finish_frame_needed_) {
-        // 音频流结束，添加结束帧
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        if (audio_queue_.size() < MAX_QUEUE_SIZE) {
-            std::string finish_json = gene_finish_params();
-            audio_queue_.emplace(finish_json, false);
-            finish_frame_needed_ = true;
-        }
-    }
-    
-    // 如果连接正常，继续发送
-    if (state_ == ConnectionState::CONNECTED) {
-        send_next_frame();
-        // 继续下一次采集
-        start_audio_timer();
-    }
-}
-
-void Session::send_next_frame() {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
-    
-    if (audio_queue_.empty()) {
-        return;
-    }
-    
-    AudioFrame& frame = audio_queue_.front();
-    
-    ws_.auto_fragment(false);
-    ws_.binary(frame.is_binary);
-    
-    ws_.async_write(net::buffer(frame.data), beast::bind_front_handler(
+    std::string start_json = gene_start_params();
+    LOG(INFO) << "try to send START Frame :" << start_json;
+    ws_.async_write(net::buffer(start_json), beast::bind_front_handler(
             &Session::on_write, shared_from_this()));
+    
+    start_audio_reading();
 }
 
 /**
@@ -266,20 +157,107 @@ void Session::send_next_frame() {
  */
 void Session::on_write(beast::error_code ec, std::size_t bytes_transferred) {
     LOG(DEBUG) << bytes_transferred << " writen ";
-    CHECK_EC_RECONNECT(ec, "write");
+    if (ec) {
+        LOG(ERROR) << "write error: " << ec.value() << ": " << ec.message();
+        try_reconnect();
+        return;
+    }
     
+    std::vector<char> audio_data;
     {
         std::lock_guard<std::mutex> lock(queue_mutex_);
         if (!audio_queue_.empty()) {
-            if (!audio_queue_.front().is_binary && !start_frame_sent_) {
-                start_frame_sent_ = true;
-            }
+            audio_data = std::move(audio_queue_.front());
             audio_queue_.pop();
         }
     }
     
-    // 继续发送下一帧
-    send_next_frame();
+    if (!audio_data.empty()) {
+        ws_.auto_fragment(false);
+        ws_.binary(true);
+        ws_.async_write(net::buffer(audio_data.data(), audio_data.size()), 
+                        beast::bind_front_handler(&Session::on_write, shared_from_this()));
+    } else if (stream_ended_) {
+        ws_.binary(false);
+        std::string finish_json = gene_finish_params();
+        LOG(INFO) << "try to send FINISH Frame :" << finish_json;
+        ws_.async_write(net::buffer(finish_json), beast::bind_front_handler(
+                &Session::on_finish_write, shared_from_this()));
+    } else {
+        timer_.expires_after(std::chrono::milliseconds(160));
+        timer_.async_wait(beast::bind_front_handler(&Session::on_timer, shared_from_this()));
+    }
+}
+
+void Session::on_timer(beast::error_code ec) {
+    if (ec) {
+        LOG(ERROR) << "timer error: " << ec.value() << ": " << ec.message();
+        return;
+    }
+    
+    std::vector<char> audio_data;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!audio_queue_.empty()) {
+            audio_data = std::move(audio_queue_.front());
+            audio_queue_.pop();
+        }
+    }
+    
+    if (!audio_data.empty()) {
+        ws_.auto_fragment(false);
+        ws_.binary(true);
+        ws_.async_write(net::buffer(audio_data.data(), audio_data.size()), 
+                        beast::bind_front_handler(&Session::on_write, shared_from_this()));
+    } else if (stream_ended_) {
+        ws_.binary(false);
+        std::string finish_json = gene_finish_params();
+        LOG(INFO) << "try to send FINISH Frame :" << finish_json;
+        ws_.async_write(net::buffer(finish_json), beast::bind_front_handler(
+                &Session::on_finish_write, shared_from_this()));
+    } else {
+        timer_.expires_after(std::chrono::milliseconds(160));
+        timer_.async_wait(beast::bind_front_handler(&Session::on_timer, shared_from_this()));
+    }
+}
+
+void Session::start_audio_reading() {
+    while (stream_) {
+        stream_.read(read_buffer_.get(), 5120);
+        std::size_t count = stream_.gcount();
+        if (count > 0) {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            if (audio_queue_.size() >= 128) {
+                LOG(WARNING) << "audio queue full, dropping oldest frame";
+                audio_queue_.pop();
+            }
+            audio_queue_.emplace(read_buffer_.get(), read_buffer_.get() + count);
+        }
+    }
+    stream_ended_ = true;
+}
+
+void Session::try_reconnect() {
+    if (reconnect_count_ >= max_reconnect_) {
+        LOG(ERROR) << "max reconnect attempts reached";
+        return;
+    }
+    
+    reconnect_count_++;
+    LOG(INFO) << "reconnecting, attempt " << reconnect_count_ << ", delay " << reconnect_delay_.count() << "ms";
+    timer_.expires_after(reconnect_delay_);
+    timer_.async_wait(beast::bind_front_handler(&Session::on_reconnect_timer, shared_from_this()));
+    reconnect_delay_ = std::chrono::milliseconds(reconnect_delay_.count() * 2);
+}
+
+void Session::on_reconnect_timer(beast::error_code ec) {
+    if (ec) {
+        LOG(ERROR) << "reconnect timer error: " << ec.value() << ": " << ec.message();
+        return;
+    }
+    LOG(INFO) << "try to resolve: " << HOST << ":" << PORT;
+    resolver_.async_resolve(HOST, std::to_string(PORT),
+                            beast::bind_front_handler(&Session::on_resolve, shared_from_this()));
 }
 
 /**
@@ -290,7 +268,7 @@ void Session::on_write(beast::error_code ec, std::size_t bytes_transferred) {
  */
 void Session::on_finish_write(beast::error_code ec, std::size_t bytes_transferred) {
     LOG(INFO) << bytes_transferred << " writen ; last Frame sent";
-    CHECK_EC_RECONNECT(ec, "write last Frame");
+    CHECK_EC_RETURN(ec, "write last Frame");
 }
 
 
@@ -300,7 +278,7 @@ void Session::on_finish_write(beast::error_code ec, std::size_t bytes_transferre
  * @param bytes_transferred
  */
 void Session::on_read(beast::error_code ec, std::size_t bytes_transferred) {
-    CHECK_EC_RECONNECT(ec, "read");
+    CHECK_EC_RETURN(ec, "read");
     LOG(INFO) << "recieve data size: " << bytes_transferred << "; " << beast::make_printable(buffer_.data());
     buffer_.consume(buffer_.size());
     ws_.async_read(buffer_, beast::bind_front_handler(
