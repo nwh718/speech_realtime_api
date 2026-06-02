@@ -3,321 +3,282 @@
 //
 
 #include "session.h"
+// 生产uuid
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
 
+
 namespace realtime_asr {
 
+// ec 不为0表示有错误发送
+#define CHECK_EC_RETURN(ec, what) do {\
+    if (ec){\
+        LOG(ERROR) << what << ": " << ec.value() << ": " << ec.message();\
+        return;\
+    }\
+}while(0);
+
+/**
+ * 发送音频数据及收到识别结果
+ * 1. 连接
+ * 1.1 DNS解析
+ * 1.2 连接端口
+ * 1.3 websocket升级握手
+ * 2. 连接成功后发送数据
+ * 2.1 发送开始参数帧
+ * 2.2 实时发送音频数据帧
+ * 2.3 库接收识别结果
+ * 2.4 发送结束帧
+关闭连接
+ */
 #ifdef WITH_SSL
 Session::Session(net::io_context &ioc, std::istream &stream, ssl::context &ctx)
-        : ioc_(ioc),
-          ssl_ctx_(&ctx),
-          resolver_(net::make_strand(ioc)),
-          stream_(stream),
-          audio_timer_(ioc),
-          reconnect_timer_(ioc),
-          pending_write_type_(PendingWriteType::None),
-          write_in_progress_(false),
-          stream_ended_(false),
-          finish_frame_sent_(false),
-          reconnecting_(false),
-          reconnect_attempts_(0),
-          reconnect_delay_(kInitialReconnectDelayMs) {
-    create_websocket();
+        : resolver_(net::make_strand(ioc)), stream_(stream),
+          audio_timer_(net::make_strand(ioc)),
+          reconnect_timer_(net::make_strand(ioc)),
+          read_buffer_(new char[5120]),
+          ws_(net::make_strand(ioc), ctx) {
+
 }
 #else
+
 Session::Session(net::io_context &ioc, std::istream &stream)
-        : ioc_(ioc),
-          resolver_(net::make_strand(ioc)),
-          stream_(stream),
-          audio_timer_(ioc),
-          reconnect_timer_(ioc),
-          pending_write_type_(PendingWriteType::None),
-          write_in_progress_(false),
-          stream_ended_(false),
-          finish_frame_sent_(false),
-          reconnecting_(false),
-          reconnect_attempts_(0),
-          reconnect_delay_(kInitialReconnectDelayMs) {
-    create_websocket();
-}
-#endif
+        : resolver_{net::make_strand(ioc)}, stream_{stream},
+          audio_timer_(net::make_strand(ioc)),
+          reconnect_timer_(net::make_strand(ioc)),
+          read_buffer_{new char[5120]},
+          ws_{net::make_strand(ioc)} {
 
-void Session::create_websocket() {
-#ifdef WITH_SSL
-    ws_.reset(new WebsocketStream(net::make_strand(ioc_), *ssl_ctx_));
-#else
-    ws_.reset(new WebsocketStream(net::make_strand(ioc_)));
-#endif
 }
 
+#endif
+
+/**
+ * 开始运行
+ */
 void Session::run() {
+    // 1.1 DNS解析，解析后调用on_resolve
     LOG(INFO) << "try to resolve: " << HOST << ":" << PORT;
     resolver_.async_resolve(HOST, std::to_string(PORT),
                             beast::bind_front_handler(&Session::on_resolve, shared_from_this()));
 }
 
+/**
+ *
+ * 1.2 连接端口， 回调on_connect
+ * @param ec
+ * @param results
+ */
 void Session::on_resolve(beast::error_code ec, tcp::resolver::results_type results) {
-    if (ec) {
-        start_reconnect("resolve", ec);
-        return;
-    }
+    CHECK_EC_RETURN(ec, "resolve");
 
-    beast::get_lowest_layer(*ws_).expires_after(std::chrono::milliseconds(2000));
-    beast::get_lowest_layer(*ws_).async_connect(results,
-                                                beast::bind_front_handler(&Session::on_connect, shared_from_this()));
+    // Set the timeout for the operation
+    beast::get_lowest_layer(ws_).expires_after(std::chrono::milliseconds(2000));
+
+    // Make the connection on the IP address we get from a lookup
+    beast::get_lowest_layer(ws_).async_connect(results,
+                                               beast::bind_front_handler(&Session::on_connect, shared_from_this()));
 }
 
+/**
+ * 1.3 websocket升级握手，回调on_handshake
+ *
+ * @param ec
+ */
 void Session::on_connect(beast::error_code ec, tcp::resolver::results_type::endpoint_type) {
-    if (ec) {
-        start_reconnect("connect", ec);
-        return;
-    }
+    CHECK_EC_RETURN(ec, "connect");
 #ifdef WITH_SSL
-    ws_->next_layer().async_handshake(ssl::stream_base::client, beast::bind_front_handler(
+    ws_.next_layer().async_handshake(ssl::stream_base::client, beast::bind_front_handler(
             &Session::on_ssl_handshake, shared_from_this()));
 #else
     handshake();
 #endif
+
 }
 
 void Session::handshake() {
-    beast::get_lowest_layer(*ws_).expires_never();
+    // Turn off the timeout on the tcp_stream, because
+    // the websocket stream has its own timeout system.
+    beast::get_lowest_layer(ws_).expires_never();
 
+    // 设置超时参数
     websocket::stream_base::timeout opt{
-            std::chrono::milliseconds(2000),
-            std::chrono::milliseconds(10000),
+            std::chrono::milliseconds(2000),   // handshake timeout
+            std::chrono::milliseconds(10000),        // idle timeout
             false
-    };
-    ws_->set_option(opt);
+    }; // if(ec == beast::error::timeout)
+    ws_.set_option(opt);
 
+    // Perform the websocket handshake
     std::string path = PATH + "?sn=" + gene_uuid();
     LOG(INFO) << "URI: " << HOST << path;
-    ws_->async_handshake(HOST, path, beast::bind_front_handler(&Session::on_handshake, shared_from_this()));
+    ws_.async_handshake(HOST, path, beast::bind_front_handler(&Session::on_handshake, shared_from_this()));
 }
 
 #ifdef WITH_SSL
 void Session::on_ssl_handshake(beast::error_code ec) {
-    if (ec) {
-        start_reconnect("ssl handshake", ec);
-        return;
-    }
+    CHECK_EC_RETURN(ec, "on_ssl_handshake");
     handshake();
 }
 #endif
 
+/**
+ * 2.1 发送开始参数帧， 回调on_write
+ *
+ * @param ec
+ */
 void Session::on_handshake(beast::error_code ec) {
-    if (ec) {
-        start_reconnect("handshake", ec);
-        return;
-    }
+    CHECK_EC_RETURN(ec, "handshake");
 
-    reconnecting_ = false;
-    reconnect_attempts_ = 0;
-    reconnect_delay_ = std::chrono::milliseconds(kInitialReconnectDelayMs);
-    write_in_progress_ = false;
-    pending_write_type_ = PendingWriteType::None;
-
-    ws_->async_read(buffer_, beast::bind_front_handler(
+    // 接收回调
+    ws_.async_read(buffer_, beast::bind_front_handler(
             &Session::on_read,
             shared_from_this()));
-
-    control_frame_ = gene_start_params();
-    pending_write_type_ = PendingWriteType::Start;
-    write_in_progress_ = true;
-    ws_->binary(false);
-    LOG(INFO) << "try to send START Frame :" << control_frame_;
-    ws_->async_write(net::buffer(control_frame_), beast::bind_front_handler(
+    std::string start_json = gene_start_params();
+    LOG(INFO) << "try to send START Frame :" << start_json;
+    
+    // START 帧不能用 current_send_buffer_ 发送（或者专门为其分配），为了简单直接用 string
+    // 但 string 会被销毁，应该存入 current_send_buffer_
+    current_send_buffer_.assign(start_json.begin(), start_json.end());
+    ws_.async_write(net::buffer(current_send_buffer_), beast::bind_front_handler(
             &Session::on_write, shared_from_this()));
+
+    // 开始定时读取音频
+    start_audio_timer();
+}
+
+/**
+ * 2.2 实时发送音频数据帧，回调on_write
+ * 2.4 音频流结束，发送结束帧，回调on_finish_write
+ * @param ec
+ * @param bytes_transferred
+ */
+void Session::on_write(beast::error_code ec, std::size_t bytes_transferred) {
+    LOG(DEBUG) << bytes_transferred << " writen ";
+    is_writing_ = false;
+
+    if (ec) {
+        LOG(ERROR) << "write error: " << ec.value() << ": " << ec.message();
+        do_reconnect();
+        return;
+    }
+    
+    reconnect_attempts_ = 0; // 成功发送，重置重连次数
+    do_write_next();
+}
+
+void Session::do_write_next() {
+    if (is_writing_) return;
+
+    std::vector<char> buf;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (!audio_queue_.empty()) {
+            buf = std::move(audio_queue_.front());
+            audio_queue_.pop_front();
+        }
+    }
+
+    if (!buf.empty()) {
+        is_writing_ = true;
+        current_send_buffer_ = std::move(buf);
+        ws_.auto_fragment(false);
+        ws_.binary(true);
+        ws_.async_write(net::buffer(current_send_buffer_), beast::bind_front_handler(
+                &Session::on_write, shared_from_this()));
+    } else if (is_finished_) {
+        is_writing_ = true;
+        ws_.binary(false);
+        std::string finish_json = gene_finish_params();
+        LOG(INFO) << "try to send FINISH Frame :" << finish_json;
+        current_send_buffer_.assign(finish_json.begin(), finish_json.end());
+        ws_.async_write(net::buffer(current_send_buffer_), beast::bind_front_handler(
+                &Session::on_finish_write, shared_from_this()));
+    }
 }
 
 void Session::start_audio_timer() {
-    if (stream_ended_ || reconnecting_) {
-        return;
-    }
-
+    if (is_finished_) return;
+    // 使用 steady_timer 替代 sleep
     audio_timer_.expires_after(std::chrono::milliseconds(160));
     audio_timer_.async_wait(beast::bind_front_handler(&Session::on_audio_timer, shared_from_this()));
 }
 
 void Session::on_audio_timer(beast::error_code ec) {
-    if (ec == net::error::operation_aborted) {
-        return;
-    }
-    if (ec) {
-        LOG(ERROR) << "audio timer: " << ec.value() << ": " << ec.message();
-        return;
-    }
-    if (reconnecting_ || stream_ended_) {
-        return;
-    }
+    if (ec) return;
 
-    bool queue_full = false;
-    {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        queue_full = audio_queue_.size() >= kMaxAudioQueueFrames;
-    }
-
-    if (!queue_full) {
-        stream_.read(read_buffer_.data(), kAudioFrameBytes);
-        std::streamsize bytes_read = stream_.gcount();
-        if (bytes_read > 0) {
-            std::vector<char> frame(read_buffer_.begin(), read_buffer_.begin() + bytes_read);
+    if (stream_ && !is_finished_) {
+        std::vector<char> buf(5120);
+        stream_.read(buf.data(), buf.size());
+        if (stream_.gcount() > 0) {
+            buf.resize(stream_.gcount());
             std::lock_guard<std::mutex> lock(queue_mutex_);
-            audio_queue_.push(std::move(frame));
+            if (audio_queue_.size() < 128) {
+                audio_queue_.push_back(std::move(buf));
+            } else {
+                LOG(WARNING) << "Audio queue full, dropping frame";
+            }
+        }
+        if (!stream_ || stream_.eof()) {
+            is_finished_ = true;
         } else {
-            stream_ended_ = true;
+            start_audio_timer();
         }
-    }
-
-    send_next_frame();
-
-    if (!stream_ended_) {
-        start_audio_timer();
+        // 尝试发送
+        do_write_next();
     }
 }
 
-void Session::send_next_frame() {
-    if (reconnecting_ || write_in_progress_) {
+void Session::do_reconnect() {
+    if (reconnect_attempts_ >= 3) {
+        LOG(ERROR) << "Max reconnect attempts reached. Giving up.";
         return;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        if (!audio_queue_.empty()) {
-            outbound_audio_frame_ = std::move(audio_queue_.front());
-            audio_queue_.pop();
+    int delay = 1000 * (1 << reconnect_attempts_);
+    reconnect_attempts_++;
+    LOG(INFO) << "Reconnecting in " << delay << " ms (attempt " << reconnect_attempts_ << "/3)";
+
+    is_writing_ = false;
+
+    reconnect_timer_.expires_after(std::chrono::milliseconds(delay));
+    reconnect_timer_.async_wait([this](beast::error_code ec) {
+        if (!ec) {
+            // 重新开始连接流程
+            run();
         }
-    }
-
-    if (!outbound_audio_frame_.empty()) {
-        pending_write_type_ = PendingWriteType::Audio;
-        write_in_progress_ = true;
-        ws_->auto_fragment(false);
-        ws_->binary(true);
-        ws_->async_write(net::buffer(outbound_audio_frame_), beast::bind_front_handler(
-                &Session::on_write, shared_from_this()));
-        return;
-    }
-
-    if (!stream_ended_ || finish_frame_sent_) {
-        return;
-    }
-
-    control_frame_ = gene_finish_params();
-    pending_write_type_ = PendingWriteType::Finish;
-    write_in_progress_ = true;
-    ws_->binary(false);
-    LOG(INFO) << "try to send FINISH Frame :" << control_frame_;
-    ws_->async_write(net::buffer(control_frame_), beast::bind_front_handler(
-            &Session::on_finish_write, shared_from_this()));
+    });
 }
 
-void Session::on_write(beast::error_code ec, std::size_t bytes_transferred) {
-    LOG(DEBUG) << bytes_transferred << " writen ";
-    if (ec) {
-        start_reconnect("write", ec);
-        return;
-    }
-
-    PendingWriteType completed_write = pending_write_type_;
-    pending_write_type_ = PendingWriteType::None;
-    write_in_progress_ = false;
-
-    if (completed_write == PendingWriteType::Audio) {
-        outbound_audio_frame_.clear();
-    }
-
-    if (completed_write == PendingWriteType::Start) {
-        start_audio_timer();
-    }
-
-    send_next_frame();
-}
-
+/**
+ * 结束帧写回调
+ *
+ * @param ec
+ * @param bytes_transferred
+ */
 void Session::on_finish_write(beast::error_code ec, std::size_t bytes_transferred) {
     LOG(INFO) << bytes_transferred << " writen ; last Frame sent";
-    if (ec) {
-        pending_write_type_ = PendingWriteType::None;
-        write_in_progress_ = false;
-        start_reconnect("write last Frame", ec);
-        return;
-    }
-
-    pending_write_type_ = PendingWriteType::None;
-    write_in_progress_ = false;
-    finish_frame_sent_ = true;
+    CHECK_EC_RETURN(ec, "write last Frame");
 }
 
-void Session::on_read(beast::error_code ec, std::size_t bytes_transferred) {
-    if (ec) {
-        if (ec == websocket::error::closed && finish_frame_sent_) {
-            return;
-        }
-        start_reconnect("read", ec);
-        return;
-    }
 
+/**
+ * 2.3 库接收识别结果， 回调on_read
+ * @param ec
+ * @param bytes_transferred
+ */
+void Session::on_read(beast::error_code ec, std::size_t bytes_transferred) {
+    CHECK_EC_RETURN(ec, "read");
     LOG(INFO) << "recieve data size: " << bytes_transferred << "; " << beast::make_printable(buffer_.data());
     buffer_.consume(buffer_.size());
-    ws_->async_read(buffer_, beast::bind_front_handler(
+    ws_.async_read(buffer_, beast::bind_front_handler(
             &Session::on_read, shared_from_this()));
 }
 
-void Session::start_reconnect(const char *what, beast::error_code ec) {
-    LOG(ERROR) << what << ": " << ec.value() << ": " << ec.message();
-
-    if (reconnecting_) {
-        return;
-    }
-    if (reconnect_attempts_ >= kMaxReconnectAttempts) {
-        LOG(ERROR) << "reconnect exhausted after " << reconnect_attempts_ << " attempts";
-        return;
-    }
-
-    reconnecting_ = true;
-    reset_connection();
-
-    std::chrono::milliseconds delay = reconnect_delay_;
-    ++reconnect_attempts_;
-    reconnect_delay_ = std::chrono::milliseconds(reconnect_delay_.count() * 2);
-
-    LOG(INFO) << "schedule reconnect attempt " << reconnect_attempts_ << " after " << delay.count() << " ms";
-    reconnect_timer_.expires_after(delay);
-    reconnect_timer_.async_wait(beast::bind_front_handler(&Session::on_reconnect_timer, shared_from_this()));
-}
-
-void Session::on_reconnect_timer(beast::error_code ec) {
-    if (ec == net::error::operation_aborted) {
-        return;
-    }
-    if (ec) {
-        LOG(ERROR) << "reconnect timer: " << ec.value() << ": " << ec.message();
-        return;
-    }
-
-    reconnecting_ = false;
-    create_websocket();
-    run();
-}
-
-void Session::reset_connection() {
-    audio_timer_.cancel();
-    reconnect_timer_.cancel();
-    buffer_.consume(buffer_.size());
-    outbound_audio_frame_.clear();
-    control_frame_.clear();
-    pending_write_type_ = PendingWriteType::None;
-    write_in_progress_ = false;
-
-    beast::error_code ignored_ec;
-    resolver_.cancel();
-    if (ws_) {
-        beast::get_lowest_layer(*ws_).socket().shutdown(tcp::socket::shutdown_both, ignored_ec);
-        beast::get_lowest_layer(*ws_).socket().close(ignored_ec);
-    }
-}
-
+/**
+ * 开始帧参数
+ * @return
+ */
 std::string Session::gene_start_params() {
     auto data = create_map();
     data["appid"] = APPID;
@@ -332,12 +293,20 @@ std::string Session::gene_start_params() {
     return JsonWriter::to_string(params);
 }
 
+/**
+ * 结束帧参数
+ * @return
+ */
 std::string Session::gene_finish_params() {
     auto params = create_map();
     params["type"] = "FINISH";
     return JsonWriter::to_string(params);
 }
 
+/**
+ * 生成uuid
+ * @return
+ */
 std::string Session::gene_uuid() {
     boost::uuids::uuid a_uuid = boost::uuids::random_generator()();
     return boost::uuids::to_string(a_uuid);
