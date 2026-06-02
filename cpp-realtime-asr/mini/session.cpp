@@ -34,8 +34,6 @@ namespace realtime_asr {
 #ifdef WITH_SSL
 Session::Session(net::io_context &ioc, std::istream &stream, ssl::context &ctx)
         : resolver_(net::make_strand(ioc)), stream_(stream),
-          audio_timer_(net::make_strand(ioc)),
-          reconnect_timer_(net::make_strand(ioc)),
           read_buffer_(new char[5120]),
           ws_(net::make_strand(ioc), ctx) {
 
@@ -44,8 +42,6 @@ Session::Session(net::io_context &ioc, std::istream &stream, ssl::context &ctx)
 
 Session::Session(net::io_context &ioc, std::istream &stream)
         : resolver_{net::make_strand(ioc)}, stream_{stream},
-          audio_timer_(net::make_strand(ioc)),
-          reconnect_timer_(net::make_strand(ioc)),
           read_buffer_{new char[5120]},
           ws_{net::make_strand(ioc)} {
 
@@ -136,15 +132,10 @@ void Session::on_handshake(beast::error_code ec) {
             shared_from_this()));
     std::string start_json = gene_start_params();
     LOG(INFO) << "try to send START Frame :" << start_json;
-    
-    // START 帧不能用 current_send_buffer_ 发送（或者专门为其分配），为了简单直接用 string
-    // 但 string 会被销毁，应该存入 current_send_buffer_
-    current_send_buffer_.assign(start_json.begin(), start_json.end());
-    ws_.async_write(net::buffer(current_send_buffer_), beast::bind_front_handler(
+    ws_.async_write(net::buffer(start_json), beast::bind_front_handler(
             &Session::on_write, shared_from_this()));
 
-    // 开始定时读取音频
-    start_audio_timer();
+
 }
 
 /**
@@ -155,99 +146,21 @@ void Session::on_handshake(beast::error_code ec) {
  */
 void Session::on_write(beast::error_code ec, std::size_t bytes_transferred) {
     LOG(DEBUG) << bytes_transferred << " writen ";
-    is_writing_ = false;
-
-    if (ec) {
-        LOG(ERROR) << "write error: " << ec.value() << ": " << ec.message();
-        do_reconnect();
-        return;
-    }
-    
-    reconnect_attempts_ = 0; // 成功发送，重置重连次数
-    do_write_next();
-}
-
-void Session::do_write_next() {
-    if (is_writing_) return;
-
-    std::vector<char> buf;
-    {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        if (!audio_queue_.empty()) {
-            buf = std::move(audio_queue_.front());
-            audio_queue_.pop_front();
-        }
-    }
-
-    if (!buf.empty()) {
-        is_writing_ = true;
-        current_send_buffer_ = std::move(buf);
+    CHECK_EC_RETURN(ec, "write");
+    if (stream_) {
+        stream_.read(read_buffer_.get(), 5120);
         ws_.auto_fragment(false);
         ws_.binary(true);
-        ws_.async_write(net::buffer(current_send_buffer_), beast::bind_front_handler(
+        ws_.async_write(net::buffer(read_buffer_.get(), stream_.gcount()), beast::bind_front_handler(
                 &Session::on_write, shared_from_this()));
-    } else if (is_finished_) {
-        is_writing_ = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(160));
+    } else {
         ws_.binary(false);
         std::string finish_json = gene_finish_params();
         LOG(INFO) << "try to send FINISH Frame :" << finish_json;
-        current_send_buffer_.assign(finish_json.begin(), finish_json.end());
-        ws_.async_write(net::buffer(current_send_buffer_), beast::bind_front_handler(
+        ws_.async_write(net::buffer(finish_json), beast::bind_front_handler(
                 &Session::on_finish_write, shared_from_this()));
     }
-}
-
-void Session::start_audio_timer() {
-    if (is_finished_) return;
-    // 使用 steady_timer 替代 sleep
-    audio_timer_.expires_after(std::chrono::milliseconds(160));
-    audio_timer_.async_wait(beast::bind_front_handler(&Session::on_audio_timer, shared_from_this()));
-}
-
-void Session::on_audio_timer(beast::error_code ec) {
-    if (ec) return;
-
-    if (stream_ && !is_finished_) {
-        std::vector<char> buf(5120);
-        stream_.read(buf.data(), buf.size());
-        if (stream_.gcount() > 0) {
-            buf.resize(stream_.gcount());
-            std::lock_guard<std::mutex> lock(queue_mutex_);
-            if (audio_queue_.size() < 128) {
-                audio_queue_.push_back(std::move(buf));
-            } else {
-                LOG(WARNING) << "Audio queue full, dropping frame";
-            }
-        }
-        if (!stream_ || stream_.eof()) {
-            is_finished_ = true;
-        } else {
-            start_audio_timer();
-        }
-        // 尝试发送
-        do_write_next();
-    }
-}
-
-void Session::do_reconnect() {
-    if (reconnect_attempts_ >= 3) {
-        LOG(ERROR) << "Max reconnect attempts reached. Giving up.";
-        return;
-    }
-
-    int delay = 1000 * (1 << reconnect_attempts_);
-    reconnect_attempts_++;
-    LOG(INFO) << "Reconnecting in " << delay << " ms (attempt " << reconnect_attempts_ << "/3)";
-
-    is_writing_ = false;
-
-    reconnect_timer_.expires_after(std::chrono::milliseconds(delay));
-    reconnect_timer_.async_wait([this](beast::error_code ec) {
-        if (!ec) {
-            // 重新开始连接流程
-            run();
-        }
-    });
 }
 
 /**

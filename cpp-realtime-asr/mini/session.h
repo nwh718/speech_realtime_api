@@ -12,9 +12,6 @@
 #include <string>
 #include <thread>
 #include <chrono>
-#include <deque>
-#include <mutex>
-#include <vector>
 
 
 #include <boost/beast/core.hpp>
@@ -77,26 +74,6 @@ private:
     beast::flat_buffer buffer_;
     std::unique_ptr<char> read_buffer_;
     std::istream &stream_;
-
-    // 新增：用于替代 sleep 的定时器
-    net::steady_timer audio_timer_;
-    net::steady_timer reconnect_timer_;
-    // 新增：线程安全音频缓冲队列（最大128帧）
-    std::deque<std::vector<char>> audio_queue_;
-    std::mutex queue_mutex_;
-    // 新增：重连机制状态
-    int reconnect_attempts_{0};
-    bool is_writing_{false};
-    bool is_finished_{false};
-
-    // 新增：内部方法
-    void start_audio_timer();
-    void on_audio_timer(beast::error_code ec);
-    void do_write_next();
-    void do_reconnect();
-    
-    // 发送缓冲区，用于保存当前正在发送的数据，避免在 async_write 期间被销毁
-    std::vector<char> current_send_buffer_;
 
     // 1.2 DNS解析成功回调， 并开始连接端口
     void on_resolve(beast::error_code ec, tcp::resolver::results_type results);
