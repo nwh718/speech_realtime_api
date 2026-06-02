@@ -12,6 +12,11 @@
 #include <string>
 #include <thread>
 #include <chrono>
+#include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <atomic>
+#include <vector>
 
 
 #include <boost/beast/core.hpp>
@@ -60,7 +65,6 @@ public:
 
 #endif
 
-    // 1.1 DNS解析
     void run();
 
 
@@ -75,10 +79,20 @@ private:
     std::unique_ptr<char> read_buffer_;
     std::istream &stream_;
 
-    // 1.2 DNS解析成功回调， 并开始连接端口
+    static constexpr std::size_t FRAME_SIZE = 5120;
+    static constexpr std::size_t MAX_BUFFER_FRAMES = 128;
+    static constexpr int MAX_RETRIES = 3;
+    static constexpr int INITIAL_RETRY_DELAY_MS = 1000;
+
+    net::steady_timer timer_;
+    std::mutex queue_mutex_;
+    std::deque<std::vector<char>> audio_queue_;
+    std::atomic<bool> stream_eof_{false};
+    std::atomic<int> retry_count_{0};
+    std::atomic<bool> is_reconnecting_{false};
+
     void on_resolve(beast::error_code ec, tcp::resolver::results_type results);
 
-    // 1.3 连接端口成功回调, 开始websocket握手
     void on_connect(beast::error_code ec, tcp::resolver::results_type::endpoint_type);
 
 #ifdef WITH_SSL
@@ -87,26 +101,30 @@ private:
 
     void handshake();
 
-    // 2.1 websocket升级握手成功， 发送开始参数帧
     void on_handshake(beast::error_code ec);
 
-    // 2.2 开始参数帧成功，发送音频数据，并回调这个方法
-    // 2.4 音频数据发送完，发送结束帧
     void on_write(beast::error_code ec, std::size_t bytes_transferred);
 
-    // 结束帧发送成功
+    void on_timer(beast::error_code ec);
+
+    void schedule_audio_send();
+
+    void buffer_audio_frames();
+
+    bool send_next_buffered_frame();
+
+    void try_reconnect();
+
+    void on_reconnect_timer(beast::error_code ec);
+
     void on_finish_write(beast::error_code ec, std::size_t bytes_transferred);
 
-    // 库接收识别结果
     void on_read(beast::error_code ec, std::size_t bytes_transferred);
 
-    // 开始参数帧
     std::string gene_start_params();
 
-    // 结束参数帧
     std::string gene_finish_params();
 
-    // 生产uuid
     std::string gene_uuid();
 };
 }
