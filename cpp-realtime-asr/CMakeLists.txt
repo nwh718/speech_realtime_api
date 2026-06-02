@@ -39,3 +39,30 @@ if(WITH_SSL_OPTION)
         message(FATAL_ERROR "openssl not found , in Ubuntu: apt-get install libssl-dev")
     endif(HAVE_SSL_H)
 endif(WITH_SSL_OPTION)
+
+# 音频捕获测试
+option(BUILD_AUDIO_TEST "Build audio capture test" ON)
+if(BUILD_AUDIO_TEST)
+    add_executable(test_audio_capture 
+        test_audio_capture.cpp 
+        audio_capture.cpp 
+        ${COMMON_SOURCE_FILES} 
+        thirdparty/src/easylogging/easylogging++.cc
+    )
+    target_link_libraries(test_audio_capture pthread)
+    
+    # Linux 需要 ALSA 库
+    if(UNIX AND NOT APPLE)
+        find_library(ALSA_LIBRARY asound)
+        if(ALSA_LIBRARY)
+            target_link_libraries(test_audio_capture ${ALSA_LIBRARY})
+        else()
+            message(WARNING "ALSA library not found, test may not compile")
+        endif()
+    endif()
+    
+    # Windows 需要 winmm 库
+    if(WIN32)
+        target_link_libraries(test_audio_capture winmm)
+    endif()
+endif()
